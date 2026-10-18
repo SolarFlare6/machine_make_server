@@ -10,6 +10,7 @@ from auto_config import run_setup_wizard
 from auth import Authenticator, TrustStore
 from capability_mapper import CapabilityMapper
 from config import ConfigurationManager
+from desktop_controller import DesktopController
 from device_agent import DeviceAgent
 from discovery import DiscoveryAdvertiser
 from dcp_handler import DCPHandler
@@ -140,6 +141,399 @@ async def console_loop(
             print(f"Unknown command '{cmd}'. Type 'qr' to generate QR code, or 'help' for options.")
 
 
+_NVML_INITIALIZED = False
+_NVML_FAILED = False
+
+_WIN_PDH_INITIALIZED = False
+_WIN_PDH_FAILED = False
+_WIN_PDH_QUERY = None
+_WIN_PDH_COUNTER_HP = None
+_WIN_PDH_COUNTER_STD = None
+
+
+def _get_windows_pdh_temperature() -> Optional[float]:
+    """
+    Fast, in-process Windows Thermal Zone temperature query via Win32 PDH (ctypes.windll.pdh).
+    Requires no third-party dependencies or admin elevation (~0.2ms per call).
+    """
+    global _WIN_PDH_INITIALIZED, _WIN_PDH_FAILED, _WIN_PDH_QUERY, _WIN_PDH_COUNTER_HP, _WIN_PDH_COUNTER_STD
+    if sys.platform != "win32" or _WIN_PDH_FAILED:
+        return None
+
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        pdh = ctypes.windll.pdh
+        PDH_FMT_DOUBLE = 0x00000200
+
+        class PDH_FMT_COUNTERVALUE_DOUBLE(ctypes.Structure):
+            _fields_ = [("CStatus", wintypes.DWORD), ("doubleValue", ctypes.c_double)]
+
+        if not _WIN_PDH_INITIALIZED:
+            h_query = wintypes.HANDLE()
+            if pdh.PdhOpenQueryW(None, 0, ctypes.byref(h_query)) != 0:
+                _WIN_PDH_FAILED = True
+                return None
+            _WIN_PDH_QUERY = h_query
+
+            h_hp = wintypes.HANDLE()
+            path_hp = r"\Thermal Zone Information(*)\High Precision Temperature"
+            if pdh.PdhAddEnglishCounterW(_WIN_PDH_QUERY, path_hp, 0, ctypes.byref(h_hp)) == 0:
+                _WIN_PDH_COUNTER_HP = h_hp
+
+            h_std = wintypes.HANDLE()
+            path_std = r"\Thermal Zone Information(*)\Temperature"
+            if pdh.PdhAddEnglishCounterW(_WIN_PDH_QUERY, path_std, 0, ctypes.byref(h_std)) == 0:
+                _WIN_PDH_COUNTER_STD = h_std
+
+            if _WIN_PDH_COUNTER_HP is None and _WIN_PDH_COUNTER_STD is None:
+                pdh.PdhCloseQuery(_WIN_PDH_QUERY)
+                _WIN_PDH_QUERY = None
+                _WIN_PDH_FAILED = True
+                return None
+
+            _WIN_PDH_INITIALIZED = True
+
+        if pdh.PdhCollectQueryData(_WIN_PDH_QUERY) != 0:
+            return None
+
+        val = PDH_FMT_COUNTERVALUE_DOUBLE()
+        if _WIN_PDH_COUNTER_HP is not None:
+            if pdh.PdhGetFormattedCounterValue(_WIN_PDH_COUNTER_HP, PDH_FMT_DOUBLE, None, ctypes.byref(val)) == 0:
+                raw = val.doubleValue
+                # High Precision Temperature is in tenths of Kelvin (e.g. 3412 -> 341.2 K -> 68.05 C),
+                # or occasionally directly in Kelvin if < 500
+                temp_c = (raw / 10.0 - 273.15) if raw > 1000 else (raw - 273.15)
+                if 0.0 < temp_c < 130.0:
+                    return round(temp_c, 1)
+
+        if _WIN_PDH_COUNTER_STD is not None:
+            if pdh.PdhGetFormattedCounterValue(_WIN_PDH_COUNTER_STD, PDH_FMT_DOUBLE, None, ctypes.byref(val)) == 0:
+                raw = val.doubleValue
+                temp_c = (raw / 10.0 - 273.15) if raw > 1000 else (raw - 273.15)
+                if 0.0 < temp_c < 130.0:
+                    return round(temp_c, 1)
+    except Exception:
+        _WIN_PDH_FAILED = True
+
+    return None
+
+
+def get_system_temperature(default: Optional[float] = 45.0) -> Optional[float]:
+    """
+    Cross-platform CPU / SoC temperature reader for Windows, macOS, and Linux.
+    Strictly reads CPU / SoC thermal sensors (excluding GPU sensors).
+    Tries platform-native thermal interfaces in order of accuracy and speed before falling back.
+    """
+    _EXCLUDE_KEYWORDS = ("gpu", "amdgpu", "nouveau", "radeon", "nvme", "wifi", "battery")
+
+    # 1. Linux / FreeBSD: psutil.sensors_temperatures()
+    try:
+        import psutil
+        if hasattr(psutil, "sensors_temperatures"):
+            temps = psutil.sensors_temperatures() or {}
+            if temps:
+                # Prefer primary CPU / SoC thermal drivers
+                preferred_keys = (
+                    "coretemp", "k10temp", "zenpower", "cpu_thermal",
+                    "soc_thermal", "cpu-thermal", "acpitz", "arm-scmi", "rp1_adc",
+                )
+                for key in preferred_keys:
+                    if key in temps and temps[key]:
+                        entries = temps[key]
+                        # Check for a package/die label first
+                        for entry in entries:
+                            lbl = (entry.label or "").lower()
+                            if any(k in lbl for k in ("package", "tctl", "tdie", "cpu", "soc")):
+                                if 0.0 < entry.current < 130.0:
+                                    return round(float(entry.current), 1)
+                        valid = [
+                            float(e.current) for e in entries
+                            if 0.0 < e.current < 130.0 and not any(ex in (e.label or "").lower() for ex in _EXCLUDE_KEYWORDS)
+                        ]
+                        if valid:
+                            return round(sum(valid) / len(valid), 1)
+
+                # Fallback to any valid CPU sensor reported by psutil (strictly excluding GPUs and peripherals)
+                for key, entries in temps.items():
+                    k_lower = key.lower()
+                    if any(ex in k_lower for ex in _EXCLUDE_KEYWORDS):
+                        continue
+                    valid = [
+                        float(e.current) for e in entries
+                        if 0.0 < e.current < 130.0 and not any(ex in (e.label or "").lower() for ex in _EXCLUDE_KEYWORDS)
+                    ]
+                    if valid:
+                        return round(sum(valid) / len(valid), 1)
+    except Exception:
+        pass
+
+    # 2. Linux / Raspberry Pi sysfs thermal zones & hwmon (strictly excluding GPU zones)
+    if sys.platform.startswith("linux"):
+        try:
+            import glob, os
+            thermal_zone_dirs = sorted(glob.glob("/sys/class/thermal/thermal_zone*"))
+            for tz in thermal_zone_dirs:
+                type_file = os.path.join(tz, "type")
+                temp_file = os.path.join(tz, "temp")
+                if os.path.exists(type_file):
+                    try:
+                        with open(type_file, "r") as tf:
+                            tz_type = tf.read().strip().lower()
+                        if any(ex in tz_type for ex in _EXCLUDE_KEYWORDS):
+                            continue
+                    except Exception:
+                        pass
+                if os.path.exists(temp_file):
+                    try:
+                        with open(temp_file, "r") as f:
+                            raw = float(f.read().strip())
+                            temp_c = raw / 1000.0 if raw > 200.0 else raw
+                            if 0.0 < temp_c < 130.0:
+                                return round(temp_c, 1)
+                    except Exception:
+                        continue
+
+            hwmon_dirs = sorted(glob.glob("/sys/class/hwmon/hwmon*"))
+            for hwd in hwmon_dirs:
+                name_file = os.path.join(hwd, "name")
+                if os.path.exists(name_file):
+                    try:
+                        with open(name_file, "r") as nf:
+                            dev_name = nf.read().strip().lower()
+                        if any(ex in dev_name for ex in _EXCLUDE_KEYWORDS):
+                            continue
+                    except Exception:
+                        pass
+                for temp_path in sorted(glob.glob(os.path.join(hwd, "temp*_input"))):
+                    try:
+                        with open(temp_path, "r") as f:
+                            raw = float(f.read().strip())
+                            temp_c = raw / 1000.0 if raw > 200.0 else raw
+                            if 0.0 < temp_c < 130.0:
+                                return round(temp_c, 1)
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+
+    # 3. Windows: Win32 PDH Thermal Zone counters or CPU WMI
+    if sys.platform == "win32":
+        # In-process Win32 PDH ACPI thermal zone query
+        pdh_temp = _get_windows_pdh_temperature()
+        if pdh_temp is not None:
+            return pdh_temp
+
+        # Try WMI (LibreHardwareMonitor / OpenHardwareMonitor strictly for CPU sensors)
+        try:
+            import wmi  # type: ignore
+            for ns in (r"root\LibreHardwareMonitor", r"root\OpenHardwareMonitor"):
+                try:
+                    w = wmi.WMI(namespace=ns)
+                    sensors = w.Sensor(SensorType="Temperature")
+                    cpu_temps = [
+                        float(s.Value) for s in sensors
+                        if s.Value is not None and "cpu" in (s.Name or "").lower() and 0.0 < float(s.Value) < 130.0
+                    ]
+                    if cpu_temps:
+                        return round(sum(cpu_temps) / len(cpu_temps), 1)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+        # Fallback on Windows: query ACPI ThermalZone via CIM/PowerShell
+        try:
+            import subprocess
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command",
+                 "(Get-CimInstance Win32_PerfFormattedData_Counters_ThermalZoneInformation).HighPrecisionTemperature"],
+                timeout=1.5,
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            first_line = out.splitlines()[0].strip() if out else ""
+            if first_line.isdigit():
+                raw = float(first_line)
+                temp_c = (raw / 10.0 - 273.15) if raw > 1000 else (raw - 273.15)
+                if 0.0 < temp_c < 130.0:
+                    return round(temp_c, 1)
+        except Exception:
+            pass
+
+        try:
+            import subprocess
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command",
+                 "(Get-CimInstance Win32_PerfFormattedData_Counters_ThermalZoneInformation).Temperature"],
+                timeout=1.5,
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            first_line = out.splitlines()[0].strip() if out else ""
+            if first_line.isdigit():
+                raw = float(first_line)
+                temp_c = (raw / 10.0 - 273.15) if raw > 1000 else (raw - 273.15)
+                if 0.0 < temp_c < 130.0:
+                    return round(temp_c, 1)
+        except Exception:
+            pass
+
+    # 4. macOS (Darwin): osx-cpu-temp / smctemp CLI or AppleSmartBattery SMC sensor via ioreg
+    if sys.platform == "darwin":
+        try:
+            import re, shutil, subprocess
+            for cli in ("osx-cpu-temp", "smctemp"):
+                if shutil.which(cli):
+                    args = [cli, "-c"] if cli == "smctemp" else [cli]
+                    out = subprocess.check_output(
+                        args, timeout=1.0, text=True, stderr=subprocess.DEVNULL
+                    ).strip()
+                    m = re.search(r"(\d+(?:\.\d+)?)", out)
+                    if m:
+                        val = float(m.group(1))
+                        if 0.0 < val < 130.0:
+                            return round(val, 1)
+
+            # Unprivileged macOS fallback via AppleSmartBattery IOKit registry
+            if shutil.which("ioreg"):
+                out = subprocess.check_output(
+                    ["ioreg", "-r", "-n", "AppleSmartBattery", "-d", "1"],
+                    timeout=1.0,
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                )
+                m = re.search(r'"Temperature"\s*=\s*(\d+)', out)
+                if m:
+                    raw = float(m.group(1))
+                    temp_c = (raw / 10.0 - 273.15) if 2730 <= raw <= 3800 else (raw / 100.0)
+                    if 0.0 < temp_c < 130.0:
+                        return round(temp_c, 1)
+        except Exception:
+            pass
+
+    return default
+
+
+# Alias for explicit CPU temperature querying
+get_cpu_temperature = get_system_temperature
+
+
+def get_gpu_utilization() -> Optional[float]:
+    """
+    Best-effort GPU utilization query across platforms (NVIDIA NVML/CLI, AMD/Intel DRM sysfs).
+    Returns utilization percentage (0.0 - 100.0) or None if no GPU is detectable/supported.
+    """
+    global _NVML_INITIALIZED, _NVML_FAILED
+
+    # 1. NVIDIA NVML via pynvml (fastest, in-process, zero subprocess overhead)
+    if not _NVML_FAILED:
+        try:
+            import pynvml
+            if not _NVML_INITIALIZED:
+                pynvml.nvmlInit()
+                _NVML_INITIALIZED = True
+            device_count = pynvml.nvmlDeviceGetCount()
+            if device_count > 0:
+                total_util = 0.0
+                for i in range(device_count):
+                    handle = pynvml.nvmlDeviceGetHandleByIndex(i)
+                    rates = pynvml.nvmlDeviceGetUtilizationRates(handle)
+                    total_util += rates.gpu
+                return round(total_util / device_count, 1)
+        except Exception:
+            _NVML_FAILED = True
+
+    # 2. NVIDIA CLI (nvidia-smi fallback)
+    try:
+        import shutil, subprocess
+        if shutil.which("nvidia-smi"):
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+                timeout=1.0,
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            lines = [line.strip() for line in out.splitlines() if line.strip()]
+            if lines:
+                vals = [float(v) for v in lines if v.replace(".", "", 1).isdigit()]
+                if vals:
+                    return round(sum(vals) / len(vals), 1)
+    except Exception:
+        pass
+
+    # 3. Linux AMD/Intel GPU DRM sysfs (/sys/class/drm/card*/device/gpu_busy_percent)
+    try:
+        import glob
+        busy_files = glob.glob("/sys/class/drm/card*/device/gpu_busy_percent")
+        if busy_files:
+            vals = []
+            for path in busy_files:
+                try:
+                    with open(path, "r") as f:
+                        content = f.read().strip()
+                        if content.isdigit():
+                            vals.append(float(content))
+                except Exception:
+                    pass
+            if vals:
+                return round(sum(vals) / len(vals), 1)
+    except Exception:
+        pass
+
+    return None
+
+
+def collect_telemetry_snapshot(robot_controller: Optional[RobotController] = None) -> dict:
+    """Builds a complete system + hardware telemetry snapshot dictionary."""
+    cpu_val = 0.0
+    ram_val = 0.0
+    temp_val = get_system_temperature(default=45.0)
+    gpu_val = get_gpu_utilization()
+    power_source = "dc_external"
+    battery_pct = None
+
+    try:
+        import psutil
+        cpu_val = float(psutil.cpu_percent(interval=None))
+        ram_val = float(psutil.virtual_memory().percent)
+        batt = psutil.sensors_battery()
+        if batt is not None:
+            battery_pct = round(float(batt.percent), 1)
+            power_source = "ac_power" if batt.power_plugged else "battery"
+    except Exception:
+        pass
+
+    imu_data = robot_controller.get_mpu6050_telemetry() if robot_controller else {
+        "pitch": 0.42,
+        "roll": -1.15,
+        "yaw": 0.0,
+        "accel": {"x": 0.01, "y": -0.04, "z": 0.99},
+        "gyro": {"x": 0.2, "y": -0.5, "z": 0.1},
+    }
+
+    servo_data = robot_controller.get_servo_angles_dict() if robot_controller else {
+        "2": 110, "3": 70, "4": 50,
+        "5": 110, "6": 110, "7": 150,
+        "8": 130, "9": 70, "10": 40,
+        "11": 80, "12": 90, "13": 160,
+    }
+
+    return {
+        "cpu": round(cpu_val, 1),
+        "ram": round(ram_val, 1),
+        "temp": round(temp_val, 1) if temp_val is not None else 45.0,
+        "cpu_temp": round(temp_val, 1) if temp_val is not None else 45.0,
+        "gpu": round(gpu_val, 1) if gpu_val is not None else None,
+        "power_source": power_source,
+        "battery": battery_pct,
+        "voltage": None,
+        "imu": imu_data,
+        "servos": servo_data,
+    }
+
+
 async def telemetry_loop(
     event_manager: EventManager,
     session_manager: SessionManager,
@@ -154,51 +548,7 @@ async def telemetry_loop(
             if not session_manager.sessions_subscribed_to("telemetry"):
                 continue
 
-            cpu_val = 0.0
-            ram_val = 0.0
-            temp_val = 45.0
-            gpu_val = 0.0
-
-            try:
-                import psutil
-                cpu_val = float(psutil.cpu_percent(interval=None))
-                ram_val = float(psutil.virtual_memory().percent)
-            except Exception:
-                pass
-
-            # Read Raspberry Pi CPU temperature if available
-            try:
-                with open("/sys/class/thermal/thermal_zone0/temp", "r") as f:
-                    temp_val = float(f.read().strip()) / 1000.0
-            except Exception:
-                pass
-
-            imu_data = robot_controller.get_mpu6050_telemetry() if robot_controller else {
-                "pitch": 0.42,
-                "roll": -1.15,
-                "yaw": 0.0,
-                "accel": {"x": 0.01, "y": -0.04, "z": 0.99},
-                "gyro": {"x": 0.2, "y": -0.5, "z": 0.1},
-            }
-
-            servo_data = robot_controller.get_servo_angles_dict() if robot_controller else {
-                "2": 110, "3": 70, "4": 50,
-                "5": 110, "6": 110, "7": 150,
-                "8": 130, "9": 70, "10": 40,
-                "11": 80, "12": 90, "13": 160,
-            }
-
-            telemetry_data = {
-                "cpu": round(cpu_val, 1),
-                "ram": round(ram_val, 1),
-                "temp": round(temp_val, 1),
-                "gpu": round(gpu_val, 1),
-                "power_source": "dc_in",
-                "battery": None,
-                "voltage": None,
-                "imu": imu_data,
-                "servos": servo_data,
-            }
+            telemetry_data = collect_telemetry_snapshot(robot_controller=robot_controller)
             await event_manager.emit("telemetry", telemetry_data)
         except asyncio.CancelledError:
             break
@@ -288,9 +638,17 @@ async def run(
     # 4. Physical configuration
     physical_config = physical_config or {}
 
-    # Robot Controller: the "software module" the Capability Mapper needs
-    # to unlock movement capabilities (device_server_hardware_mapper.txt section 23).
-    robot_controller = RobotController(physical_config, hardware_map=hardware_map)
+    is_computer = (
+        identity.device_type == "computer"
+        or identity.profile in ("computer", "laptop", "desktop", "mac", "pc", "workstation")
+    )
+    has_robot_hw = bool(physical_config.get("servos") or physical_config.get("pca9685"))
+
+    # Robot Controller: only instantiated when this is a robot or has robot hardware
+    if not is_computer or has_robot_hw:
+        robot_controller = RobotController(physical_config, hardware_map=hardware_map)
+    else:
+        robot_controller = None
 
     # 5. Capability Map
     capability_mapper = CapabilityMapper(robot_controller=robot_controller)
@@ -298,8 +656,16 @@ async def run(
     logger.info("capabilities: %s", capabilities)
 
     # 6. Tool Registry
+    from system_power import SystemPowerManager
+    power_manager = SystemPowerManager(robot_controller=robot_controller)
+    desktop_controller = DesktopController(power_manager=power_manager)
     tool_registry = ToolRegistry()
-    tool_registry.build_default_tools(capabilities, robot_controller, config.safety_limits)
+    tool_registry.build_default_tools(
+        capabilities, robot_controller, config.safety_limits,
+        power_manager=power_manager,
+        desktop_controller=desktop_controller,
+        hardware_map=hardware_map,
+    )
     logger.info("registered tools: %s", list(tool_registry.all_tools().keys()))
 
     # Supporting managers used by the DCP Handler / Device Agent pipeline.

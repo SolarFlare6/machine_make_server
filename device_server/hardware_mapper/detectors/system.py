@@ -39,8 +39,12 @@ def _detect_platform() -> str:
 
 
 def _total_memory_mb() -> int:
-    """Linux-specific /proc/meminfo read, falling back to None on other
-    platforms rather than pulling in psutil as a hard dependency."""
+    """Best-effort RAM detection across Windows, macOS, and Linux."""
+    try:
+        import psutil
+        return int(psutil.virtual_memory().total // (1024 * 1024))
+    except Exception:
+        pass
     try:
         with open("/proc/meminfo", "r") as f:
             for line in f:
@@ -53,9 +57,52 @@ def _total_memory_mb() -> int:
 
 
 def _storage_info() -> list:
-    """Best-effort disk usage for the root filesystem only. A full
-    multi-mount storage inventory is out of scope for the initial
-    implementation."""
+    """Best-effort disk usage inventory across Windows, macOS, and Linux."""
+    storage = []
+    try:
+        import psutil
+        for part in psutil.disk_partitions(all=False):
+            try:
+                usage = psutil.disk_usage(part.mountpoint)
+                total_mb = usage.total // (1024 * 1024)
+                free_mb = usage.free // (1024 * 1024)
+                used_mb = usage.used // (1024 * 1024)
+                percent = round(usage.percent, 1)
+                storage.append({
+                    "mount": part.mountpoint,
+                    "device": part.device,
+                    "fstype": part.fstype,
+                    "total_mb": total_mb,
+                    "free_mb": free_mb,
+                    "used_mb": used_mb,
+                    "percent": percent,
+                })
+            except (PermissionError, OSError):
+                continue
+        if storage:
+            return storage
+    except Exception:
+        pass
+
+    try:
+        import shutil
+        root = os.path.abspath(os.sep)
+        usage = shutil.disk_usage(root)
+        total_mb = usage.total // (1024 * 1024)
+        free_mb = usage.free // (1024 * 1024)
+        used_mb = usage.used // (1024 * 1024)
+        percent = round((used_mb / total_mb) * 100, 1) if total_mb else 0.0
+        return [{
+            "mount": root,
+            "device": root,
+            "total_mb": total_mb,
+            "free_mb": free_mb,
+            "used_mb": used_mb,
+            "percent": percent,
+        }]
+    except Exception:
+        pass
+
     try:
         usage = os.statvfs("/")
         total_mb = (usage.f_frsize * usage.f_blocks) // (1024 * 1024)
@@ -63,6 +110,67 @@ def _storage_info() -> list:
         return [{"mount": "/", "total_mb": total_mb, "free_mb": free_mb}]
     except (AttributeError, OSError):
         return []
+
+
+def _battery_info() -> Dict[str, Any]:
+    """Detect battery charge level and plugged status if present."""
+    try:
+        import psutil
+        battery = psutil.sensors_battery()
+        if battery is not None:
+            return {
+                "available": True,
+                "percent": round(battery.percent, 1),
+                "power_plugged": bool(battery.power_plugged),
+                "secsleft": battery.secsleft if battery.secsleft != -2 else None,
+            }
+    except Exception:
+        pass
+    return {"available": False}
+
+
+def _gpu_info() -> Dict[str, Any]:
+    """Detect presence and model of GPU if available."""
+    # 1. Check pynvml
+    try:
+        import pynvml
+        pynvml.nvmlInit()
+        cnt = pynvml.nvmlDeviceGetCount()
+        if cnt > 0:
+            names = []
+            for i in range(cnt):
+                h = pynvml.nvmlDeviceGetHandleByIndex(i)
+                raw_name = pynvml.nvmlDeviceGetName(h)
+                names.append(raw_name if isinstance(raw_name, str) else raw_name.decode("utf-8", "ignore"))
+            return {
+                "available": True,
+                "count": cnt,
+                "model": ", ".join(names),
+            }
+    except Exception:
+        pass
+
+    # 2. Check nvidia-smi CLI
+    try:
+        import shutil, subprocess
+        if shutil.which("nvidia-smi"):
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                timeout=1.0,
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            lines = [l.strip() for l in out.splitlines() if l.strip()]
+            if lines:
+                return {
+                    "available": True,
+                    "count": len(lines),
+                    "model": ", ".join(lines),
+                }
+    except Exception:
+        pass
+
+    return {"available": False}
 
 
 def detect() -> Dict[str, Any]:
@@ -78,6 +186,9 @@ def detect() -> Dict[str, Any]:
         except (FileNotFoundError, PermissionError, OSError):
             pass
 
+        if not cpu_model:
+            cpu_model = platform.processor() or None
+
         return {
             "available": True,
             "device": {
@@ -90,8 +201,10 @@ def detect() -> Dict[str, Any]:
                     "cores": cpu_count,
                     "model": cpu_model,
                 },
+                "gpu": _gpu_info(),
                 "memory_mb": _total_memory_mb(),
                 "storage": _storage_info(),
+                "battery": _battery_info(),
                 "hostname": socket.gethostname(),
             },
         }

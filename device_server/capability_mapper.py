@@ -38,8 +38,18 @@ class CapabilityMapper:
         has_audio_out = bool(devices.get("audio", {}).get("output"))
         has_led = "led" in physical_config
 
+        os_name = (hardware_map.get("device", {}).get("os") or "").lower()
+        platform_name = (hardware_map.get("device", {}).get("platform") or "").lower()
+        is_computer = (
+            physical_config.get("display") or
+            physical_config.get("portable") is not None or
+            os_name in ("windows", "macos", "darwin") or
+            platform_name in ("pc", "laptop", "desktop", "mac", "workstation") or
+            self._robot_controller is None
+        )
+
         # Low-level and high-level capabilities matching Section 2 specification
-        if self._robot_controller is not None:
+        if self._robot_controller is not None and not is_computer:
             capabilities.append({
                 "id": "robotics",
                 "type": "robotics",
@@ -89,7 +99,7 @@ class CapabilityMapper:
                 "enabled": True,
             })
 
-        if interfaces.get("gpio") or self._robot_controller is not None:
+        if interfaces.get("gpio") or (self._robot_controller is not None and not is_computer):
             capabilities.append({
                 "id": "gpio",
                 "type": "gpio",
@@ -102,7 +112,7 @@ class CapabilityMapper:
             })
         if interfaces.get("i2c"):
             capabilities.append("i2c")
-        if (has_pca9685 and has_servos) or self._robot_controller is not None:
+        if (has_pca9685 and has_servos) or (self._robot_controller is not None and not is_computer):
             capabilities.append({
                 "id": "pwm",
                 "type": "pwm",
@@ -126,11 +136,54 @@ class CapabilityMapper:
         if interfaces.get("wifi") or interfaces.get("bluetooth"):
             capabilities.append("network")
 
+        # Desktop / Workstation Mapping & Hardware Capabilities (PC / Mac)
+        if is_computer:
+            capabilities.append({
+                "id": "mapping",
+                "type": "desktop_mapping",
+                "name": "Virtual Trackpad & Keyboard",
+                "description": "Virtual mouse cursor, text typing, shortcuts, and workstation lock",
+                "params": {"trackpad": True, "keyboard": True, "media": True},
+                "enabled": True,
+            })
+            capabilities.append({
+                "id": "power",
+                "type": "power",
+                "name": "System Power Controls",
+                "description": "Workstation shutdown, restart, and sleep power controls",
+                "params": {"actions": ["shutdown", "reboot", "sleep"]},
+                "enabled": True,
+            })
+            system_info = hardware_map.get("system", {})
+            dev_info = hardware_map.get("device", {})
+            storage_list = system_info.get("storage", [])
+            battery_info = system_info.get("battery", {})
+            capabilities.append({
+                "id": "system_hardware",
+                "type": "hardware",
+                "name": f"{dev_info.get('os', 'Host').capitalize()} System Hardware",
+                "description": "Host system CPU, RAM, storage volumes, battery, and peripherals",
+                "params": {
+                    "os": dev_info.get("os"),
+                    "platform": dev_info.get("platform"),
+                    "architecture": dev_info.get("architecture"),
+                    "hostname": system_info.get("hostname"),
+                    "cpu_cores": system_info.get("cpu", {}).get("cores"),
+                    "cpu_model": system_info.get("cpu", {}).get("model"),
+                    "gpu_model": system_info.get("gpu", {}).get("model") if system_info.get("gpu", {}).get("available") else None,
+                    "memory_mb": system_info.get("memory_mb"),
+                    "storage": storage_list,
+                    "battery": battery_info if battery_info.get("available") else None,
+                    "cameras_count": len(devices.get("cameras", [])),
+                    "usb_count": len(devices.get("usb", [])),
+                },
+                "enabled": True,
+            })
+            capabilities += ["mouse", "keyboard", "media_control", "desktop", "storage", "audio", "power", "telemetry"]
+
         # Higher-level capabilities: require a robot controller (or
         # equivalent software module) AND the low-level building blocks.
-        # Note: Robot hardware has no battery indicator/measurement circuit;
-        # do not advertise "battery" so the mobile app displays "DC In".
-        if self._robot_controller is not None:
+        if self._robot_controller is not None and not is_computer:
             capabilities += [
                 "telemetry", "emergency_stop", "config",
                 "camera", "taking_pictures", "needle_ai", "ai",

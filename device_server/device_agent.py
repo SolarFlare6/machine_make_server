@@ -15,6 +15,7 @@ should always call into execute_tool() rather than invoking a tool's
 handler directly.
 """
 
+import inspect
 from typing import Any, Dict
 
 from safety_manager import SafetyManager, SafetyViolation
@@ -80,7 +81,9 @@ class DeviceAgent:
             return {"task_id": task_id}
 
         try:
-            result = await tool.handler(**parameters)
+            result = tool.handler(**parameters)
+            if inspect.isawaitable(result):
+                result = await result
         except Exception as exc:  # noqa: BLE001
             raise DCPError("INTERNAL_ERROR", str(exc)) from exc
 

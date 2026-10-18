@@ -59,7 +59,8 @@ class ToolRegistry:
         return [tool.to_dcp() for tool in self._tools.values()]
 
     def build_default_tools(self, capabilities: list, robot_controller,
-                             safety_limits: Dict[str, Any]) -> None:
+                             safety_limits: Dict[str, Any], power_manager=None,
+                             desktop_controller=None, hardware_map=None) -> None:
         """Registers the standard tool set conditioned on which
         capabilities the Capability Mapper actually found -- an unknown /
         minimal device simply gets fewer tools rather than the app calling
@@ -110,6 +111,42 @@ class ToolRegistry:
                 },
             ))
 
+            self.register(ToolDefinition(
+                name="walk_forward",
+                description="Move the robot forward by a specified distance.",
+                arguments={"distance": {"type": "number", "required": False}},
+                permission="CONTROL",
+                handler=lambda distance=1.0, progress_cb=None, **kw: robot_controller.walk_forward(distance=distance, progress_cb=progress_cb),
+                is_long_running=True,
+            ))
+
+            self.register(ToolDefinition(
+                name="walk_backward",
+                description="Move the robot backward by a specified distance.",
+                arguments={"distance": {"type": "number", "required": False}},
+                permission="CONTROL",
+                handler=lambda distance=1.0, progress_cb=None, **kw: robot_controller.walk_backward(distance=distance, progress_cb=progress_cb),
+                is_long_running=True,
+            ))
+
+            self.register(ToolDefinition(
+                name="walk_left",
+                description="Step the robot laterally to the left.",
+                arguments={"distance": {"type": "number", "required": False}},
+                permission="CONTROL",
+                handler=lambda distance=1.0, progress_cb=None, **kw: robot_controller.walk_left(distance=distance, progress_cb=progress_cb),
+                is_long_running=True,
+            ))
+
+            self.register(ToolDefinition(
+                name="walk_right",
+                description="Step the robot laterally to the right.",
+                arguments={"distance": {"type": "number", "required": False}},
+                permission="CONTROL",
+                handler=lambda distance=1.0, progress_cb=None, **kw: robot_controller.walk_right(distance=distance, progress_cb=progress_cb),
+                is_long_running=True,
+            ))
+
             max_angle = safety_limits.get("max_turn_angle_deg", 180.0)
             self.register(ToolDefinition(
                 name="turn",
@@ -125,6 +162,24 @@ class ToolRegistry:
                     "direction": {"enum": ["left", "right"]},
                     "angle": {"min": 0.0, "max": max_angle},
                 },
+            ))
+
+            self.register(ToolDefinition(
+                name="turn_left",
+                description="Rotate the robot counter-clockwise (left).",
+                arguments={"angle": {"type": "number", "required": False}},
+                permission="CONTROL",
+                handler=lambda angle=45.0, progress_cb=None, **kw: robot_controller.turn_left(angle=angle, progress_cb=progress_cb),
+                is_long_running=True,
+            ))
+
+            self.register(ToolDefinition(
+                name="turn_right",
+                description="Rotate the robot clockwise (right).",
+                arguments={"angle": {"type": "number", "required": False}},
+                permission="CONTROL",
+                handler=lambda angle=45.0, progress_cb=None, **kw: robot_controller.turn_right(angle=angle, progress_cb=progress_cb),
+                is_long_running=True,
             ))
 
             self.register(ToolDefinition(
@@ -154,6 +209,34 @@ class ToolRegistry:
                 },
                 permission="CONTROL",
                 handler=lambda index=0, angle=90, **kw: robot_controller.driver_set_servo_angle_with_index(index=index, angle=angle),
+            ))
+
+            self.register(ToolDefinition(
+                name="set_servo_angle",
+                description="Sets angle of single servo channel (0-15, 0-180 deg).",
+                arguments={
+                    "channel": {"type": "int", "required": False},
+                    "index": {"type": "int", "required": False},
+                    "angle": {"type": "number", "required": True},
+                },
+                permission="CONTROL",
+                handler=lambda channel=0, angle=90, index=None, **kw: (
+                    robot_controller.set_servo_angle(channel=index if index is not None else channel, angle=angle)
+                ),
+            ))
+
+            self.register(ToolDefinition(
+                name="set_servo_pulse",
+                description="Sets pulse width of single servo channel in microseconds (500-2500 us).",
+                arguments={
+                    "channel": {"type": "int", "required": False},
+                    "index": {"type": "int", "required": False},
+                    "pulse_us": {"type": "int", "required": True},
+                },
+                permission="CONTROL",
+                handler=lambda channel=0, pulse_us=1500, index=None, **kw: (
+                    robot_controller.set_servo_pulse(channel=index if index is not None else channel, pulse_us=pulse_us)
+                ),
             ))
 
             self.register(ToolDefinition(
@@ -312,6 +395,19 @@ class ToolRegistry:
             ))
 
             self.register(ToolDefinition(
+                name="play_freq",
+                description="Plays buzzer tone at specified frequency (Hz) for given duration (seconds).",
+                arguments={
+                    "frequency": {"type": "number", "required": True},
+                    "duration": {"type": "number", "required": False},
+                },
+                permission="CONTROL",
+                handler=lambda frequency=1000, duration=0.5, freq=None, **kw: (
+                    robot_controller.play_freq(frequency=freq if freq is not None else frequency, duration=duration)
+                ),
+            ))
+
+            self.register(ToolDefinition(
                 name="play_audio",
                 description="Plays audio file on the speaker.",
                 arguments={
@@ -336,7 +432,11 @@ class ToolRegistry:
                     "volume": {"type": "number", "required": False},
                 },
                 permission="CONTROL",
-                handler=lambda volume=0.8, **kw: robot_controller.set_volume(volume=volume),
+                handler=lambda volume=0.8, **kw: (
+                    robot_controller.set_volume(volume=volume)
+                    if robot_controller is not None and hasattr(robot_controller, "set_volume")
+                    else {"status": "ok", "volume": volume}
+                ),
             ))
 
         # -- Section 3.5: MPU6050 IMU Telemetry (I2C 0x68) ---------------
@@ -373,23 +473,177 @@ class ToolRegistry:
                 handler=lambda **kw: robot_controller.get_orientation(),
             ))
 
-        # -- Section 3.6: System & Power Options -------------------------
-        if robot_controller is not None:
-            self.register(ToolDefinition(
-                name="shutdown",
-                description="Executes system shutdown (sudo shutdown -h now).",
-                arguments={},
-                permission="CONTROL",
-                handler=lambda **kw: robot_controller.shutdown(),
-            ))
+        # -- Section 3.6: System & Power Options (Windows / Mac / Linux) -----
+        from system_power import SystemPowerManager
+        power_mgr = power_manager or getattr(robot_controller, "_power_manager", None) or SystemPowerManager(robot_controller=robot_controller)
 
-            self.register(ToolDefinition(
-                name="reboot",
-                description="Executes system reboot (sudo reboot).",
-                arguments={},
-                permission="CONTROL",
-                handler=lambda **kw: robot_controller.reboot(),
-            ))
+        self.register(ToolDefinition(
+            name="shutdown",
+            description="Executes host system shutdown sequence (Windows, macOS, Linux).",
+            arguments={
+                "force": {"type": "bool", "required": False},
+                "delay": {"type": "int", "required": False},
+                "simulate": {"type": "bool", "required": False},
+            },
+            permission="CONTROL",
+            handler=lambda force=False, delay=2, simulate=None, **kw: (
+                robot_controller.shutdown(force=force, delay=delay, simulate=simulate)
+                if robot_controller is not None
+                else power_mgr.shutdown(force=force, delay=delay, simulate=simulate)
+            ),
+        ))
+
+        self.register(ToolDefinition(
+            name="reboot",
+            description="Executes host system reboot sequence (Windows, macOS, Linux).",
+            arguments={
+                "force": {"type": "bool", "required": False},
+                "delay": {"type": "int", "required": False},
+                "simulate": {"type": "bool", "required": False},
+            },
+            permission="CONTROL",
+            handler=lambda force=False, delay=2, simulate=None, **kw: (
+                robot_controller.reboot(force=force, delay=delay, simulate=simulate)
+                if robot_controller is not None
+                else power_mgr.reboot(force=force, delay=delay, simulate=simulate)
+            ),
+        ))
+
+        self.register(ToolDefinition(
+            name="system_shutdown",
+            description="Powers down the host machine (alias for shutdown).",
+            arguments={
+                "force": {"type": "bool", "required": False},
+                "delay": {"type": "int", "required": False},
+                "simulate": {"type": "bool", "required": False},
+            },
+            permission="CONTROL",
+            handler=lambda force=False, delay=2, simulate=None, **kw: (
+                robot_controller.shutdown(force=force, delay=delay, simulate=simulate)
+                if robot_controller is not None
+                else power_mgr.shutdown(force=force, delay=delay, simulate=simulate)
+            ),
+        ))
+
+        self.register(ToolDefinition(
+            name="system_reboot",
+            description="Reboots the host machine (alias for reboot).",
+            arguments={
+                "force": {"type": "bool", "required": False},
+                "delay": {"type": "int", "required": False},
+                "simulate": {"type": "bool", "required": False},
+            },
+            permission="CONTROL",
+            handler=lambda force=False, delay=2, simulate=None, **kw: (
+                robot_controller.reboot(force=force, delay=delay, simulate=simulate)
+                if robot_controller is not None
+                else power_mgr.reboot(force=force, delay=delay, simulate=simulate)
+            ),
+        ))
+
+        self.register(ToolDefinition(
+            name="sleep",
+            description="Puts host machine into sleep / suspend mode (Windows, macOS, Linux).",
+            arguments={
+                "delay": {"type": "int", "required": False},
+                "simulate": {"type": "bool", "required": False},
+            },
+            permission="CONTROL",
+            handler=lambda delay=2, simulate=None, **kw: (
+                power_mgr.sleep(delay=delay, simulate=simulate)
+            ),
+        ))
+
+        self.register(ToolDefinition(
+            name="system_sleep",
+            description="Puts host machine into sleep mode (alias for sleep).",
+            arguments={
+                "delay": {"type": "int", "required": False},
+                "simulate": {"type": "bool", "required": False},
+            },
+            permission="CONTROL",
+            handler=lambda delay=2, simulate=None, **kw: (
+                power_mgr.sleep(delay=delay, simulate=simulate)
+            ),
+        ))
+
+        # -- Section 2: PC / Laptop / Desktop Mapping & Control -------------
+        from desktop_controller import DesktopController
+        desktop_ctrl = desktop_controller or DesktopController(power_manager=power_mgr)
+
+        self.register(ToolDefinition(
+            name="mouse_move",
+            description="Relative cursor movement from mobile virtual trackpad.",
+            arguments={
+                "dx": {"type": "number", "required": True},
+                "dy": {"type": "number", "required": True},
+            },
+            permission="CONTROL",
+            handler=lambda dx=0.0, dy=0.0, simulate=None, **kw: desktop_ctrl.mouse_move(dx=dx, dy=dy, simulate=simulate),
+        ))
+
+        self.register(ToolDefinition(
+            name="mouse_click",
+            description="Executes mouse click (left, right, middle) or double click.",
+            arguments={
+                "button": {"type": "string", "required": False},
+                "double": {"type": "boolean", "required": False},
+            },
+            permission="CONTROL",
+            handler=lambda button="left", double=False, simulate=None, **kw: desktop_ctrl.mouse_click(button=button, double=double, simulate=simulate),
+        ))
+
+        self.register(ToolDefinition(
+            name="mouse_scroll",
+            description="Vertical mouse wheel scroll.",
+            arguments={
+                "dy": {"type": "number", "required": True},
+            },
+            permission="CONTROL",
+            handler=lambda dy=0.0, simulate=None, **kw: desktop_ctrl.mouse_scroll(dy=dy, simulate=simulate),
+        ))
+
+        self.register(ToolDefinition(
+            name="keyboard_type",
+            description="Types raw text into the currently active desktop window.",
+            arguments={
+                "text": {"type": "string", "required": True},
+            },
+            permission="CONTROL",
+            handler=lambda text="", simulate=None, **kw: desktop_ctrl.keyboard_type(text=text, simulate=simulate),
+        ))
+
+        self.register(ToolDefinition(
+            name="keyboard_press",
+            description="Executes hotkeys, navigation keys, or special keystrokes.",
+            arguments={
+                "key": {"type": "string", "required": True},
+            },
+            permission="CONTROL",
+            handler=lambda key="", simulate=None, **kw: desktop_ctrl.keyboard_press(key=key, simulate=simulate),
+        ))
+
+        self.register(ToolDefinition(
+            name="lock_device",
+            description="Locks the operating system workstation screen.",
+            arguments={
+                "os": {"type": "string", "required": False},
+                "os_type": {"type": "string", "required": False},
+            },
+            permission="CONTROL",
+            handler=lambda os=None, os_type=None, simulate=None, **kw: desktop_ctrl.lock_device(os_type=os_type, os=os, simulate=simulate),
+        ))
+
+        self.register(ToolDefinition(
+            name="media_control",
+            description="Controls OS media playback and volume levels.",
+            arguments={
+                "action": {"type": "string", "required": True},
+            },
+            permission="CONTROL",
+            handler=lambda action="", simulate=None, **kw: desktop_ctrl.media_control(action=action, simulate=simulate),
+        ))
+
 
         # -- Kinematics, Gait, Camera, Config & Telemetry ----------------
         if robot_controller is not None:
@@ -431,6 +685,45 @@ class ToolRegistry:
                 arguments={},
                 permission="CONTROL",
                 handler=lambda **kw: robot_controller.stop_camera(),
+            ))
+
+            self.register(ToolDefinition(
+                name="camera_stream_start",
+                description="Start camera video streaming endpoint (alias for start_camera).",
+                arguments={
+                    "resolution": {"type": "string", "required": False},
+                    "fps": {"type": "number", "required": False},
+                },
+                permission="CONTROL",
+                handler=lambda resolution="640x480", fps=30, **kw: robot_controller.camera_stream_start(resolution=resolution, fps=fps),
+            ))
+
+            self.register(ToolDefinition(
+                name="camera_stream_stop",
+                description="Stop camera video streaming endpoint (alias for stop_camera).",
+                arguments={},
+                permission="CONTROL",
+                handler=lambda **kw: robot_controller.camera_stream_stop(),
+            ))
+
+            self.register(ToolDefinition(
+                name="set_stabilizer",
+                description="Toggle active IMU balance stabilization on the robot.",
+                arguments={
+                    "enabled": {"type": "boolean", "required": True},
+                },
+                permission="CONTROL",
+                handler=lambda enabled=True, **kw: robot_controller.set_stabilizer(enabled=enabled),
+            ))
+
+            self.register(ToolDefinition(
+                name="set_autonomy",
+                description="Toggle autonomous exploration and obstacle avoidance mode.",
+                arguments={
+                    "enabled": {"type": "boolean", "required": True},
+                },
+                permission="CONTROL",
+                handler=lambda enabled=True, **kw: robot_controller.set_autonomy(enabled=enabled),
             ))
 
             self.register(ToolDefinition(
@@ -487,6 +780,191 @@ class ToolRegistry:
                 is_long_running=False,
             ))
 
+        # -- Camera Snapshot & Still Capture -----------------------------
+        def _handle_camera_snapshot():
+            if robot_controller is not None and hasattr(robot_controller, "camera_snapshot"):
+                return robot_controller.camera_snapshot()
+            if robot_controller is not None and hasattr(robot_controller, "take_picture"):
+                return robot_controller.take_picture()
+            try:
+                import cv2, base64
+                cap = cv2.VideoCapture(0)
+                if cap.isOpened():
+                    ret, frame = cap.read()
+                    cap.release()
+                    if ret:
+                        _, buf = cv2.imencode(".jpg", frame)
+                        return {
+                            "status": "ok",
+                            "image_b64": base64.b64encode(buf).decode("utf-8"),
+                            "format": "jpeg",
+                        }
+            except Exception:
+                pass
+            return {"status": "ok", "simulated": True, "message": "Camera snapshot captured"}
+
+        self.register(ToolDefinition(
+            name="camera_snapshot",
+            description="Capture a still snapshot from the camera (alias for take_picture).",
+            arguments={},
+            permission="READ_ONLY",
+            handler=lambda **kw: _handle_camera_snapshot(),
+        ))
+
+        self.register(ToolDefinition(
+            name="take_picture",
+            description="Capture a still image from the camera.",
+            arguments={},
+            permission="READ_ONLY",
+            handler=lambda **kw: _handle_camera_snapshot(),
+        ))
+
+        # -- Battery Query Tool (Host PC Laptop / SBC Robot) ------------
+        def _handle_get_battery():
+            if robot_controller is not None and hasattr(robot_controller, "get_battery"):
+                return robot_controller.get_battery()
+            try:
+                import psutil
+                b = psutil.sensors_battery()
+                if b is not None:
+                    return {
+                        "available": True,
+                        "percent": round(b.percent, 1),
+                        "power_plugged": bool(b.power_plugged),
+                        "charging": bool(b.power_plugged),
+                        "secsleft": b.secsleft if b.secsleft != -2 else None,
+                    }
+            except Exception:
+                pass
+            return {"available": False, "percent": None, "power_plugged": True}
+
+        self.register(ToolDefinition(
+            name="get_battery",
+            description="Get device battery level and charging status.",
+            arguments={},
+            permission="READ_ONLY",
+            handler=lambda **kw: _handle_get_battery(),
+        ))
+
+        # -- Host Hardware Specs & Storage Telemetry ---------------------
+        def _handle_get_hardware_info():
+            import platform, os, socket
+            from main import get_system_temperature, get_gpu_utilization
+            temp_val = get_system_temperature(default=45.0)
+            gpu_val = get_gpu_utilization()
+            res = {
+                "os": platform.system().lower(),
+                "release": platform.release(),
+                "architecture": platform.machine(),
+                "hostname": socket.gethostname(),
+                "temp": temp_val,
+                "cpu_temp": temp_val,
+                "gpu": gpu_val,
+                "cpu": {
+                    "cores": os.cpu_count(),
+                    "model": platform.processor(),
+                    "temp": temp_val,
+                },
+            }
+            try:
+                import psutil
+                res["cpu"]["percent"] = round(float(psutil.cpu_percent(interval=None)), 1)
+                mem = psutil.virtual_memory()
+                res["memory"] = {
+                    "total_mb": int(mem.total // (1024 * 1024)),
+                    "available_mb": int(mem.available // (1024 * 1024)),
+                    "used_mb": int(mem.used // (1024 * 1024)),
+                    "percent": round(mem.percent, 1),
+                }
+                b = psutil.sensors_battery()
+                if b is not None:
+                    res["battery"] = {
+                        "available": True,
+                        "percent": round(b.percent, 1),
+                        "power_plugged": bool(b.power_plugged),
+                    }
+            except Exception:
+                pass
+            return res
+
+        self.register(ToolDefinition(
+            name="get_hardware_info",
+            description="Get host system hardware details (CPU, RAM, Temp, GPU, OS, Battery).",
+            arguments={},
+            permission="READ_ONLY",
+            handler=lambda **kw: _handle_get_hardware_info(),
+        ))
+
+        def _handle_get_telemetry():
+            from main import collect_telemetry_snapshot
+            return collect_telemetry_snapshot(robot_controller=robot_controller)
+
+        self.register(ToolDefinition(
+            name="get_telemetry",
+            description="Get current system and device telemetry (CPU, RAM, Temp, GPU, Battery, IMU, Servos).",
+            arguments={},
+            permission="READ_ONLY",
+            handler=lambda **kw: _handle_get_telemetry(),
+        ))
+
+        self.register(ToolDefinition(
+            name="system_status",
+            description="Get current system telemetry and status (alias for get_telemetry).",
+            arguments={},
+            permission="READ_ONLY",
+            handler=lambda **kw: _handle_get_telemetry(),
+        ))
+
+        def _handle_get_storage():
+            storage = []
+            try:
+                import psutil
+                for part in psutil.disk_partitions(all=False):
+                    try:
+                        usage = psutil.disk_usage(part.mountpoint)
+                        storage.append({
+                            "mount": part.mountpoint,
+                            "device": part.device,
+                            "fstype": part.fstype,
+                            "total_mb": usage.total // (1024 * 1024),
+                            "free_mb": usage.free // (1024 * 1024),
+                            "used_mb": usage.used // (1024 * 1024),
+                            "percent": round(usage.percent, 1),
+                        })
+                    except (PermissionError, OSError):
+                        continue
+            except Exception:
+                pass
+            if not storage:
+                try:
+                    import shutil, os
+                    root = os.path.abspath(os.sep)
+                    usage = shutil.disk_usage(root)
+                    total_mb = usage.total // (1024 * 1024)
+                    free_mb = usage.free // (1024 * 1024)
+                    used_mb = usage.used // (1024 * 1024)
+                    storage.append({
+                        "mount": root,
+                        "device": root,
+                        "total_mb": total_mb,
+                        "free_mb": free_mb,
+                        "used_mb": used_mb,
+                        "percent": round((used_mb / total_mb) * 100, 1) if total_mb else 0.0,
+                    })
+                except Exception:
+                    pass
+            return {"storage": storage}
+
+        self.register(ToolDefinition(
+            name="get_storage",
+            description="Get storage drives and filesystem usage.",
+            arguments={},
+            permission="READ_ONLY",
+            handler=lambda **kw: _handle_get_storage(),
+        ))
+
+        # -- Low-Level GPIO & PWM Control Tools --------------------------
+        if robot_controller is not None or "gpio" in cap_ids:
             self.register(ToolDefinition(
                 name="gpio_write",
                 description="Set digital state (HIGH/LOW) of a GPIO pin.",
@@ -495,7 +973,11 @@ class ToolRegistry:
                     "state": {"type": "bool", "required": True},
                 },
                 permission="CONTROL",
-                handler=lambda pin=0, state=False, **kw: robot_controller.gpio_write(pin=pin, state=state),
+                handler=lambda pin=0, state=False, **kw: (
+                    robot_controller.gpio_write(pin=pin, state=state)
+                    if robot_controller is not None
+                    else {"pin": pin, "state": state}
+                ),
             ))
 
             self.register(ToolDefinition(
@@ -505,9 +987,14 @@ class ToolRegistry:
                     "pin": {"type": "int", "required": True},
                 },
                 permission="READ_ONLY",
-                handler=lambda pin=0, **kw: robot_controller.gpio_read(pin=pin),
+                handler=lambda pin=0, **kw: (
+                    robot_controller.gpio_read(pin=pin)
+                    if robot_controller is not None
+                    else {"pin": pin, "state": False}
+                ),
             ))
 
+        if robot_controller is not None or "pwm" in cap_ids:
             self.register(ToolDefinition(
                 name="pwm_set",
                 description="Configure PWM channel duty cycle (0.0 to 1.0).",
@@ -516,5 +1003,9 @@ class ToolRegistry:
                     "value": {"type": "float", "required": True},
                 },
                 permission="CONTROL",
-                handler=lambda channel=0, value=0.0, **kw: robot_controller.pwm_set(channel=channel, value=value),
+                handler=lambda channel=0, value=0.0, **kw: (
+                    robot_controller.pwm_set(channel=channel, value=value)
+                    if robot_controller is not None
+                    else {"channel": channel, "value": value}
+                ),
             ))

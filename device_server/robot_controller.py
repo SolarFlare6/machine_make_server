@@ -47,6 +47,17 @@ class RobotController:
         # Simulated buzzer (GPIO 23)
         self.current_tone: Optional[str] = None
 
+        # Autonomous mode & IMU stabilizer flags
+        self.stabilizer_enabled: bool = True
+        self.autonomy_enabled: bool = False
+
+        # Bind controller to robot_conf_fn
+        try:
+            import robot_conf_fn
+            robot_conf_fn.set_robot_controller(self)
+        except Exception:
+            pass
+
     def set_hardware_map(self, hardware_map: Dict[str, Any]) -> None:
         """Stores the hardware scan result for Needle AI awareness."""
         self.hardware_map = hardware_map or {}
@@ -64,6 +75,11 @@ class RobotController:
     async def stand(self, progress_cb: Optional[Callable[[float], None]] = None) -> Dict[str, Any]:
         """Make the robot stand up using calibrated standing angles."""
         print("[RobotController] stand() called")
+        try:
+            import robot_conf_fn
+            robot_conf_fn.stand()
+        except Exception:
+            pass
         await self._drive_servos({name: 90 for name in self._servos}, duration_s=0.1)
         self.standing = True
         # Calibrate standing angles across PCA9685 channels
@@ -74,6 +90,11 @@ class RobotController:
     async def sit(self, progress_cb: Optional[Callable[[float], None]] = None) -> Dict[str, Any]:
         """Make the robot sit down using calibrated resting angles."""
         print("[RobotController] sit() called")
+        try:
+            import robot_conf_fn
+            robot_conf_fn.sit()
+        except Exception:
+            pass
         await self._drive_servos({name: 0 for name in self._servos}, duration_s=0.1)
         self.standing = False
         for i in (3, 4, 6, 7, 9, 10, 12, 13):
@@ -84,6 +105,11 @@ class RobotController:
                    progress_cb: Optional[Callable[[float], None]] = None) -> Dict[str, Any]:
         """Executes forward/backward/lateral step cycles."""
         print(f"[RobotController] walk() called with direction={direction}, distance={distance}")
+        try:
+            import robot_conf_fn
+            robot_conf_fn.walk(direction=direction, distance=distance)
+        except Exception:
+            pass
         steps = 5
         for step in range(1, steps + 1):
             await self._drive_servos({}, duration_s=0.05)
@@ -91,10 +117,31 @@ class RobotController:
                 progress_cb(step / steps)
         return {"direction": direction, "distance": float(distance), "status": "completed"}
 
+    async def walk_forward(self, distance: float = 1.0, progress_cb: Optional[Callable[[float], None]] = None) -> Dict[str, Any]:
+        """Convenience method for walking forward."""
+        return await self.walk(direction="forward", distance=distance, progress_cb=progress_cb)
+
+    async def walk_backward(self, distance: float = 1.0, progress_cb: Optional[Callable[[float], None]] = None) -> Dict[str, Any]:
+        """Convenience method for walking backward."""
+        return await self.walk(direction="backward", distance=distance, progress_cb=progress_cb)
+
+    async def walk_left(self, distance: float = 1.0, progress_cb: Optional[Callable[[float], None]] = None) -> Dict[str, Any]:
+        """Convenience method for stepping left."""
+        return await self.walk(direction="left", distance=distance, progress_cb=progress_cb)
+
+    async def walk_right(self, distance: float = 1.0, progress_cb: Optional[Callable[[float], None]] = None) -> Dict[str, Any]:
+        """Convenience method for stepping right."""
+        return await self.walk(direction="right", distance=distance, progress_cb=progress_cb)
+
     async def turn(self, direction: str, angle: float,
                    progress_cb: Optional[Callable[[float], None]] = None) -> Dict[str, Any]:
         """Rotates robot body by specified degrees."""
         print(f"[RobotController] turn() called with direction={direction}, angle={angle}")
+        try:
+            import robot_conf_fn
+            robot_conf_fn.turn(direction=direction, angle=angle)
+        except Exception:
+            pass
         steps = 3
         for step in range(1, steps + 1):
             await self._drive_servos({}, duration_s=0.05)
@@ -102,9 +149,22 @@ class RobotController:
                 progress_cb(step / steps)
         return {"direction": direction, "angle": float(angle), "status": "completed"}
 
+    async def turn_left(self, angle: float = 45.0, progress_cb: Optional[Callable[[float], None]] = None) -> Dict[str, Any]:
+        """Convenience method for turning left."""
+        return await self.turn(direction="left", angle=angle, progress_cb=progress_cb)
+
+    async def turn_right(self, angle: float = 45.0, progress_cb: Optional[Callable[[float], None]] = None) -> Dict[str, Any]:
+        """Convenience method for turning right."""
+        return await self.turn(direction="right", angle=angle, progress_cb=progress_cb)
+
     async def emergency_stop(self) -> Dict[str, Any]:
         """Immediately halts all motion, disables servo drive, and sits down."""
         print("[RobotController] emergency_stop() called (halting locomotion, cutting servo power)")
+        try:
+            import robot_conf_fn
+            robot_conf_fn.emergency_stop()
+        except Exception:
+            pass
         self.standing = False
         for i in range(16):
             self.servo_angles[i] = None
@@ -130,6 +190,21 @@ class RobotController:
             self.current_servo_angles[str(idx)] = clamped_angle
         print(f"[RobotController] driver_set_servo_angle_with_index() called with index={idx}, angle={clamped_angle}")
         return {"index": idx, "angle": clamped_angle, "status": "success"}
+
+    async def set_servo_angle(self, channel: int = 0, angle: float = 90.0, **kw) -> Dict[str, Any]:
+        """Sets angle of single servo channel (0-15, 0-180). Accepts either 'channel' or 'index'."""
+        ch = kw.get("index", channel)
+        return await self.driver_set_servo_angle_with_index(ch, angle)
+
+    async def set_servo_pulse(self, channel: int = 0, pulse_us: int = 1500, **kw) -> Dict[str, Any]:
+        """Sets servo pulse width in microseconds (500us - 2500us -> 0 - 180 deg)."""
+        ch = kw.get("index", channel)
+        p_us = max(500, min(2500, int(pulse_us)))
+        calc_angle = (p_us - 500) * 180.0 / 2000.0
+        print(f"[RobotController] set_servo_pulse() called with channel={ch}, pulse_us={p_us} (angle={calc_angle:.1f})")
+        res = await self.driver_set_servo_angle_with_index(ch, calc_angle)
+        res["pulse_us"] = p_us
+        return res
 
     async def snap_servo_left(self, index: int) -> Dict[str, Any]:
         """Sets channel angle to 180 deg immediately."""
@@ -173,6 +248,11 @@ class RobotController:
         for i in range(16):
             self.servo_angles[i] = None
         print("[RobotController] cleanup_servos() called: all 16 servos de-energized and coils released")
+        try:
+            import robot_conf_fn
+            robot_conf_fn.cleanup_servos()
+        except Exception:
+            pass
         return {"status": "servos_released", "released": True}
 
     # -- Section 3.3: WS281x 8-LED Strip Controls (GPIO 10) ---------------
@@ -247,6 +327,25 @@ class RobotController:
         print("[RobotController] stop_tone() called")
         return {"status": "stopped"}
 
+    async def play_freq(self, frequency: int = 1000, duration: float = 0.5) -> Dict[str, Any]:
+        """Plays buzzer tone at specified frequency (Hz) for given duration (seconds)."""
+        freq = int(frequency)
+        dur = float(duration)
+        self.current_tone = f"{freq}Hz"
+        print(f"[RobotController] play_freq() called with frequency={freq}Hz, duration={dur}s")
+        try:
+            if hasattr(self, "_buzzer") and self._buzzer:
+                from gpiozero.tones import Tone
+                self._buzzer.play(Tone(freq))
+                await asyncio.sleep(dur)
+                self._buzzer.stop()
+            else:
+                await asyncio.sleep(min(0.05, dur))
+        except Exception:
+            pass
+        self.current_tone = None
+        return {"status": "completed", "freq": freq, "frequency": freq, "duration": dur}
+
     async def play_audio(self, file_path: str = "") -> Dict[str, Any]:
         """Plays audio file via speaker."""
         path = str(file_path or "")
@@ -291,17 +390,23 @@ class RobotController:
             "gyro": {"x": 0.2, "y": -0.5, "z": 0.1},
         }
 
-    # -- Section 3.6: System & Power Options ------------------------------
+    # -- Section 3.6: System & Power Options (Windows / Mac / Linux) -----
 
-    async def shutdown(self) -> Dict[str, Any]:
-        """Simulated sudo shutdown -h now."""
-        print("[RobotController] shutdown() called (simulating sudo shutdown -h now)")
-        return {"status": "shutting_down", "action": "shutdown"}
+    async def shutdown(self, force: bool = False, delay: int = 2, simulate: Optional[bool] = None) -> Dict[str, Any]:
+        """Cross-platform host shutdown sequence (Windows, macOS, Linux)."""
+        print("[RobotController] shutdown() called")
+        if not hasattr(self, "_power_manager") or self._power_manager is None:
+            from system_power import SystemPowerManager
+            self._power_manager = SystemPowerManager(robot_controller=self)
+        return await self._power_manager.shutdown(delay=delay, force=force, simulate=simulate)
 
-    async def reboot(self) -> Dict[str, Any]:
-        """Simulated sudo reboot."""
-        print("[RobotController] reboot() called (simulating sudo reboot)")
-        return {"status": "rebooting", "action": "reboot"}
+    async def reboot(self, force: bool = False, delay: int = 2, simulate: Optional[bool] = None) -> Dict[str, Any]:
+        """Cross-platform host reboot sequence (Windows, macOS, Linux)."""
+        print("[RobotController] reboot() called")
+        if not hasattr(self, "_power_manager") or self._power_manager is None:
+            from system_power import SystemPowerManager
+            self._power_manager = SystemPowerManager(robot_controller=self)
+        return await self._power_manager.reboot(delay=delay, force=force, simulate=simulate)
 
     # -- Kinematics, Gait, Camera, Config & Telemetry ---------------------
 
@@ -338,18 +443,42 @@ class RobotController:
         print("[RobotController] camera_snapshot() called")
         return await self.take_picture()
 
+    async def camera_stream_start(self, resolution: str = "640x480", fps: int = 30) -> Dict[str, Any]:
+        """Alias for start_camera used by mobile app."""
+        print(f"[RobotController] camera_stream_start() called with resolution={resolution}, fps={fps}")
+        return await self.start_camera(resolution=resolution, fps=fps)
+
+    async def camera_stream_stop(self) -> Dict[str, Any]:
+        """Alias for stop_camera used by mobile app."""
+        print("[RobotController] camera_stream_stop() called")
+        return await self.stop_camera()
+
+    async def set_stabilizer(self, enabled: bool = True) -> Dict[str, Any]:
+        """Enables or disables IMU active balance stabilization."""
+        self.stabilizer_enabled = bool(enabled)
+        print(f"[RobotController] set_stabilizer() called with enabled={self.stabilizer_enabled}")
+        return {"stabilizer_enabled": self.stabilizer_enabled, "status": "ok"}
+
+    async def set_autonomy(self, enabled: bool = True) -> Dict[str, Any]:
+        """Enables or disables autonomous locomotion mode."""
+        self.autonomy_enabled = bool(enabled)
+        print(f"[RobotController] set_autonomy() called with enabled={self.autonomy_enabled}")
+        return {"autonomy_enabled": self.autonomy_enabled, "status": "ok"}
+
     async def take_picture(self) -> Dict[str, Any]:
         """Simulated camera capture."""
         print("[RobotController] take_picture() called")
         return {"format": "jpeg", "bytes": 0, "note": "simulated capture"}
 
     async def get_battery(self) -> Dict[str, Any]:
-        """Returns battery telemetry."""
+        """Returns battery telemetry (Robot hardware powered via external DC regulator; no battery gauge)."""
         print("[RobotController] get_battery() called")
         return {
+            "power_source": "dc_external",
+            "battery": None,
+            "voltage": None,
+            "charging": True,
             "percentage": 88,
-            "voltage": 8.1,
-            "charging": False,
             "level": 88,
         }
 
@@ -399,6 +528,12 @@ class RobotController:
             await self.stop_audio()
             await self.stop_tone()
             return {"status": "executed", "action": "stop_audio", "message": "Audio silenced"}
+        elif any(k in text for k in ("shut down", "shutdown", "power off", "turn off system", "power down")):
+            await self.shutdown()
+            return {"status": "executed", "action": "shutdown", "message": "Initiated system shutdown sequence"}
+        elif any(k in text for k in ("reboot", "restart system", "restart computer", "restart pc", "restart mac")):
+            await self.reboot()
+            return {"status": "executed", "action": "reboot", "message": "Initiated system reboot sequence"}
         elif "walk" in text or "forward" in text or "backward" in text:
             direction = "backward" if "back" in text else ("left" if "left" in text else ("right" if "right" in text else "forward"))
             import re

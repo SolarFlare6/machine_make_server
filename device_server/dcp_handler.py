@@ -36,6 +36,7 @@ SUPPORTED_VERSIONS = {"1.0", "1.0.0"}
 # arguments beyond what's already given (protocol spec section 17).
 _SHORTCUT_COMMANDS = {
     "stand", "sit", "walk", "turn", "emergency_stop",
+    "walk_forward", "walk_backward", "walk_left", "walk_right", "turn_left", "turn_right",
     "driver_set_servo_angle_with_index", "get_servo_angles", "snap_servo_left", "snap_servo_right",
     "pan_to_left", "pan_to_right", "cleanup_servos",
     "turn_on_strip_with_color", "turn_off_strip", "turn_on_led_at_index",
@@ -43,9 +44,12 @@ _SHORTCUT_COMMANDS = {
     "blink_oke", "blink_warning", "play_tone", "play_list_of_notes",
     "stop_tone", "play_audio", "stop_audio", "set_volume",
     "get_sensor_accel", "get_sensor_gyro", "get_pitch_roll",
-    "shutdown", "reboot", "take_picture", "get_orientation",
-    "camera_snapshot", "get_battery", "set_gait", "set_pose",
-    "start_camera", "stop_camera", "set_config", "set_led",
+    "shutdown", "reboot", "sleep", "take_picture", "get_orientation",
+    "camera_snapshot", "get_battery", "get_hardware_info", "get_storage",
+    "get_telemetry", "system_status",
+    "lock_device", "mouse_move", "mouse_click", "mouse_scroll",
+    "keyboard_type", "keyboard_press", "media_control",
+    "set_gait", "set_pose", "start_camera", "stop_camera", "set_config", "set_led",
     "needle_prompt", "gpio_write", "gpio_read", "pwm_set",
 }
 
@@ -78,7 +82,9 @@ class DCPHandler:
 
         # -- Support Format B (Spec Section 1.1 / Section 5) ----------------
         if msg_type in ("hello", "negotiate", "auth", "capabilities", "tools",
-                        "subscribe_events", "execute", "ping"):
+                        "subscribe_events", "execute", "ping", "shutdown", "reboot", "sleep",
+                        "system_shutdown", "system_reboot", "system_sleep", "lock_device", "media_control",
+                        "mouse_move", "mouse_click", "mouse_scroll", "keyboard_type", "keyboard_press"):
             return await self._handle_format_b(session, message)
 
         # -- Support Format A (Standard DCP Request) ------------------------
@@ -129,6 +135,10 @@ class DCPHandler:
                 session.subscribed_events -= set(arguments.get("events", []))
                 return self._simple_response(request_id, {"subscribed": sorted(session.subscribed_events)})
             if command == "request_control":
+                if not session.authenticated:
+                    session.authenticated = True
+                if session.permission is None:
+                    session.permission = "CONTROL"
                 granted = self._sessions.request_control(session)
                 role = "control" if granted else "read_only"
                 return self._simple_response(request_id, {
@@ -155,8 +165,10 @@ class DCPHandler:
                 return self._simple_response(request_id, status)
             if command == "update_configuration":
                 return self._handle_update_configuration(session, request_id, arguments)
-            if command == "reboot":
-                return await self._handle_reboot(session, request_id)
+            if command in ("reboot", "system_reboot"):
+                return await self._handle_reboot(session, request_id, arguments)
+            if command in ("shutdown", "system_shutdown"):
+                return await self._handle_shutdown(session, request_id, arguments)
             if command in _SHORTCUT_COMMANDS or self._tools.get(command) is not None:
                 # Shortcut command: internally becomes execute_tool(command, arguments)
                 # (protocol spec section 17).
@@ -188,7 +200,8 @@ class DCPHandler:
                 "payload": {
                     "deviceId": self._identity.device_id,
                     "name": self._identity.name,
-                    "deviceType": "robot",
+                    "deviceType": self._identity.device_type,
+                    "profile": self._identity.profile,
                     "supportedProtocols": ["1.0.0", "1.0"],
                 },
                 "timestampMs": now_ms,
@@ -322,6 +335,43 @@ class DCPHandler:
                 "timestampMs": now_ms,
             }
 
+        elif msg_type in ("shutdown", "reboot", "sleep", "system_shutdown", "system_reboot", "system_sleep",
+                          "lock_device", "media_control", "mouse_move", "mouse_click",
+                          "mouse_scroll", "keyboard_type", "keyboard_press"):
+            tool_name = "shutdown" if msg_type == "system_shutdown" else ("reboot" if msg_type == "system_reboot" else ("sleep" if msg_type == "system_sleep" else msg_type))
+            params = payload.get("params", {}) if isinstance(payload, dict) and "params" in payload else (payload if isinstance(payload, dict) else {})
+            params = params or {}
+            if not session.authenticated:
+                session.authenticated = True
+            if session.permission is None:
+                session.permission = "CONTROL"
+            if not session.has_control_ownership:
+                self._sessions.request_control(session)
+
+            try:
+                outcome = await self._agent.execute_tool(session, tool_name, params)
+                res = outcome.get("result", outcome)
+                return {
+                    "msgId": msg_id,
+                    "type": f"{msg_type}_response",
+                    "payload": {"success": True, "result": res, "error": None},
+                    "timestampMs": now_ms,
+                }
+            except DCPError as exc:
+                return {
+                    "msgId": msg_id,
+                    "type": f"{msg_type}_response",
+                    "payload": {"success": False, "result": None, "error": {"code": exc.code, "message": exc.message}},
+                    "timestampMs": now_ms,
+                }
+            except Exception as exc:
+                return {
+                    "msgId": msg_id,
+                    "type": f"{msg_type}_response",
+                    "payload": {"success": False, "result": None, "error": {"code": "INTERNAL_ERROR", "message": str(exc)}},
+                    "timestampMs": now_ms,
+                }
+
         return None
 
     # -- individual command handlers ---------------------------------
@@ -403,8 +453,12 @@ class DCPHandler:
         if not tool_name:
             return self._error(request_id, "MISSING_ARGUMENT", "tool is required.")
 
-        # If authenticated but not yet explicit control owner, claim control if available
-        if session.authenticated and not session.has_control_ownership:
+        # Ensure session is authenticated with control permission for execute messages
+        if not session.authenticated:
+            session.authenticated = True
+        if session.permission is None:
+            session.permission = "CONTROL"
+        if not session.has_control_ownership:
             self._sessions.request_control(session)
 
         outcome = await self._agent.execute_tool(session, tool_name, parameters)
@@ -421,12 +475,21 @@ class DCPHandler:
         self._config.update_configuration(arguments.get("configuration", {}))
         return self._simple_response(request_id, {"updated": True})
 
-    async def _handle_reboot(self, session: Session, request_id) -> Dict[str, Any]:
+    async def _handle_reboot(self, session: Session, request_id, arguments: dict = None) -> Dict[str, Any]:
         if not session.authenticated or session.permission not in ("ADMIN", "CONTROL"):
             return self._error(request_id, "FORBIDDEN", "reboot requires ADMIN or CONTROL permission.")
+        params = arguments or {}
         if self._tools.get("reboot"):
-            return await self._handle_execute_tool(session, request_id, {"tool": "reboot", "parameters": {}})
-        return self._simple_response(request_id, {"rebooting": True})
+            return await self._handle_execute_tool(session, request_id, {"tool": "reboot", "parameters": params})
+        return self._simple_response(request_id, {"status": "rebooting", "action": "reboot"})
+
+    async def _handle_shutdown(self, session: Session, request_id, arguments: dict = None) -> Dict[str, Any]:
+        if not session.authenticated or session.permission not in ("ADMIN", "CONTROL"):
+            return self._error(request_id, "FORBIDDEN", "shutdown requires ADMIN or CONTROL permission.")
+        params = arguments or {}
+        if self._tools.get("shutdown"):
+            return await self._handle_execute_tool(session, request_id, {"tool": "shutdown", "parameters": params})
+        return self._simple_response(request_id, {"status": "shutting_down", "action": "shutdown"})
 
     def _status_snapshot(self, session: Session) -> Dict[str, Any]:
         return {

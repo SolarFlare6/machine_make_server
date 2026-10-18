@@ -31,14 +31,31 @@ def _list_alsa_cards() -> List[Dict[str, Any]]:
 def detect() -> Dict[str, Any]:
     try:
         cards = _list_alsa_cards()
-        # /proc/asound does not distinguish input vs output capability per
-        # card without deeper /proc/asound/cardN inspection; both lists are
-        # populated with the same enumeration as a conservative baseline.
+        if cards:
+            return {
+                "available": True,
+                "audio": {
+                    "input": cards,
+                    "output": cards,
+                },
+            }
+
+        # On Windows / macOS / desktop systems without ALSA
+        import platform
+        if platform.system().lower() in ("windows", "darwin"):
+            return {
+                "available": True,
+                "audio": {
+                    "input": [{"index": 0, "name": "Default Microphone"}],
+                    "output": [{"index": 0, "name": "Default Speakers / Output"}],
+                },
+            }
+
         return {
-            "available": bool(cards),
+            "available": False,
             "audio": {
-                "input": cards,
-                "output": cards,
+                "input": [],
+                "output": [],
             },
         }
     except Exception as exc:  # noqa: BLE001

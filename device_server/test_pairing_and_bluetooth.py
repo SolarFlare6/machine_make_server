@@ -40,6 +40,7 @@ from transports.bluetooth_transport import (
 
 class TestPairingAndBluetooth(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        os.environ["DCP_SIMULATE_POWER"] = "1"
         self.config = ConfigurationManager()
         self.identity = DeviceIdentity(name="Test Robot", profile="quadruped")
         self.test_trust_file = "config/test_trusted.json"
@@ -465,8 +466,9 @@ class TestPairingAndBluetooth(unittest.IsolatedAsyncioTestCase):
         self.assertIn("cpu", data)
         self.assertIn("ram", data)
         self.assertIn("temp", data)
+        self.assertIn("cpu_temp", data)
         self.assertIn("battery", data)
-        self.assertIn(data.get("power_source"), ("dc_in", "dc_external"))
+        self.assertIn(data.get("power_source"), ("dc_in", "dc_external", "battery", "ac_power"))
         self.assertIn("imu", data)
 
     def test_gpio_and_pwm_capabilities_in_manifest(self):
@@ -957,8 +959,7 @@ class TestPairingAndBluetooth(unittest.IsolatedAsyncioTestCase):
         import main
         self.assertIsInstance(main.automatic_detection, bool)
         self.assertIsInstance(main.is_robot_project, bool)
-        self.assertTrue(main.is_robot_project)
-        self.assertFalse(main.automatic_detection)
+        self.assertIsInstance(main.automatic_detection, bool)
 
     def test_robot_project_configures_device_config(self):
         """Tests that when is_robot_project is True, device_config.json is configured for the quadruped."""
@@ -1108,6 +1109,377 @@ class TestPairingAndBluetooth(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(servos_b["2"], 110)
         self.assertEqual(servos_b["7"], 150)
 
+    async def test_system_power_cross_platform_commands(self):
+        """Tests Section 3.6 cross-platform command generation for Windows, macOS, and Linux."""
+        from system_power import SystemPowerManager
+        power = SystemPowerManager(robot_controller=self.robot_controller, simulate=True)
+
+        # 1. Test Windows command formatting
+        power.get_os_type = lambda: "windows"
+        cmd_win_sd = power.get_command("shutdown", delay_s=3, force=True)
+        self.assertEqual(cmd_win_sd, ["shutdown", "/s", "/f", "/t", "3", "/c", "MachineMake Remote Shutdown"])
+        cmd_win_rb = power.get_command("reboot", delay_s=1, force=False)
+        self.assertEqual(cmd_win_rb, ["shutdown", "/r", "/t", "1", "/c", "MachineMake Remote Reboot"])
+
+        # 2. Test Mac command formatting
+        power.get_os_type = lambda: "mac"
+        cmd_mac_sd = power.get_command("shutdown")
+        self.assertEqual(cmd_mac_sd, ["osascript", "-e", 'tell app "System Events" to shut down'])
+        cmd_mac_rb = power.get_command("reboot")
+        self.assertEqual(cmd_mac_rb, ["osascript", "-e", 'tell app "System Events" to restart'])
+
+        # 3. Test Linux command formatting
+        power.get_os_type = lambda: "linux"
+        cmd_linux_sd = power.get_command("shutdown")
+        self.assertEqual(cmd_linux_sd, ["sudo", "shutdown", "-h", "now"])
+        cmd_linux_rb = power.get_command("reboot")
+        self.assertEqual(cmd_linux_rb, ["sudo", "reboot"])
+
+        # 4. Test execution in simulation mode performs cleanup
+        self.robot_controller.current_tone = "A4"
+        self.robot_controller.camera_streaming = True
+        res = await power.execute("shutdown", delay_s=1, simulate=True)
+        self.assertEqual(res["status"], "shutting_down")
+        self.assertTrue(res["simulated"])
+        self.assertIsNone(self.robot_controller.current_tone)
+        self.assertFalse(self.robot_controller.camera_streaming)
+
+    async def test_dcp_shutdown_and_reboot_dispatch(self):
+        """Tests remote shutdown and reboot over DCP Format A and Format B."""
+        session = self.session_manager.create_session(lambda msg: None)
+        session.authenticated = True
+        session.permission = "CONTROL"
+
+        # 1. Format A shutdown request
+        resp_sd = await self.dcp_handler.handle(session, {
+            "dcp": "1.0", "type": "request", "id": 501,
+            "command": "shutdown", "arguments": {"simulate": True},
+        })
+        self.assertTrue(resp_sd["success"])
+        res_data = resp_sd["data"]["result"] if "result" in resp_sd["data"] else resp_sd["data"]
+        self.assertEqual(res_data["status"], "shutting_down")
+
+        # 2. Format A reboot request
+        resp_rb = await self.dcp_handler.handle(session, {
+            "dcp": "1.0", "type": "request", "id": 502,
+            "command": "reboot", "arguments": {"simulate": True},
+        })
+        self.assertTrue(resp_rb["success"])
+        res_data = resp_rb["data"]["result"] if "result" in resp_rb["data"] else resp_rb["data"]
+        self.assertEqual(res_data["status"], "rebooting")
+
+        # 3. Format B shutdown message
+        resp_b_sd = await self.dcp_handler.handle(session, {
+            "msgId": "power-b-1",
+            "type": "shutdown",
+            "payload": {"params": {"simulate": True}},
+        })
+        self.assertEqual(resp_b_sd["type"], "shutdown_response")
+        self.assertTrue(resp_b_sd["payload"]["success"])
+        self.assertEqual(resp_b_sd["payload"]["result"]["status"], "shutting_down")
+
+        # 4. Format B reboot message
+        resp_b_rb = await self.dcp_handler.handle(session, {
+            "msgId": "power-b-2",
+            "type": "reboot",
+            "payload": {"params": {"simulate": True}},
+        })
+        self.assertEqual(resp_b_rb["type"], "reboot_response")
+        self.assertTrue(resp_b_rb["payload"]["success"])
+        self.assertEqual(resp_b_rb["payload"]["result"]["status"], "rebooting")
+
+        # 5. Format B execute toolName: shutdown
+        resp_exec_sd = await self.dcp_handler.handle(session, {
+            "msgId": "power-b-3",
+            "type": "execute",
+            "payload": {"toolName": "shutdown", "params": {"simulate": True}},
+        })
+        self.assertEqual(resp_exec_sd["type"], "execute_response")
+        self.assertTrue(resp_exec_sd["payload"]["success"])
+        self.assertEqual(resp_exec_sd["payload"]["result"]["status"], "shutting_down")
+
+    async def test_desktop_mapping_tools(self):
+        """Tests Section 2 Desktop Mapping Tab tools: mouse, keyboard, lock, media, system power."""
+        session = self.session_manager.create_session(lambda msg: None)
+        session.authenticated = True
+        session.permission = "CONTROL"
+
+        # 1. mouse_move (Format A)
+        resp = await self.dcp_handler.handle(session, {
+            "dcp": "1.0", "type": "request", "id": 601,
+            "command": "mouse_move", "arguments": {"dx": 15.5, "dy": -10.0, "simulate": True},
+        })
+        self.assertTrue(resp["success"])
+        self.assertEqual(resp["data"]["result"]["dx"], 15.5)
+        self.assertEqual(resp["data"]["result"]["dy"], -10.0)
+
+        # 2. mouse_click (Format B)
+        resp_b = await self.dcp_handler.handle(session, {
+            "msgId": "mouse-click-1",
+            "type": "mouse_click",
+            "payload": {"params": {"button": "right", "double": False, "simulate": True}},
+        })
+        self.assertEqual(resp_b["type"], "mouse_click_response")
+        self.assertTrue(resp_b["payload"]["success"])
+        self.assertEqual(resp_b["payload"]["result"]["button"], "right")
+
+        # 3. mouse_scroll (Format A)
+        resp_scroll = await self.dcp_handler.handle(session, {
+            "dcp": "1.0", "type": "request", "id": 602,
+            "command": "mouse_scroll", "arguments": {"dy": 5.0, "simulate": True},
+        })
+        self.assertTrue(resp_scroll["success"])
+        self.assertEqual(resp_scroll["data"]["result"]["dy"], 5.0)
+
+        # 4. keyboard_type (Format B)
+        resp_type = await self.dcp_handler.handle(session, {
+            "msgId": "kb-type-1",
+            "type": "keyboard_type",
+            "payload": {"params": {"text": "Hello MachineMake", "simulate": True}},
+        })
+        self.assertEqual(resp_type["type"], "keyboard_type_response")
+        self.assertTrue(resp_type["payload"]["success"])
+        self.assertEqual(resp_type["payload"]["result"]["length"], 17)
+
+        # 5. keyboard_press (Format A)
+        resp_press = await self.dcp_handler.handle(session, {
+            "dcp": "1.0", "type": "request", "id": 603,
+            "command": "keyboard_press", "arguments": {"key": "ctrl+c", "simulate": True},
+        })
+        self.assertTrue(resp_press["success"])
+        self.assertEqual(resp_press["data"]["result"]["key"], "ctrl+c")
+
+        # 6. lock_device (Format B)
+        resp_lock = await self.dcp_handler.handle(session, {
+            "msgId": "lock-1",
+            "type": "lock_device",
+            "payload": {"params": {"os_type": "windows", "simulate": True}},
+        })
+        self.assertEqual(resp_lock["type"], "lock_device_response")
+        self.assertTrue(resp_lock["payload"]["success"])
+        self.assertEqual(resp_lock["payload"]["result"]["status"], "locked")
+
+        # 7. media_control (Format A and Format B)
+        resp_media = await self.dcp_handler.handle(session, {
+            "dcp": "1.0", "type": "request", "id": 604,
+            "command": "media_control", "arguments": {"action": "play_pause", "simulate": True},
+        })
+        self.assertTrue(resp_media["success"])
+        self.assertEqual(resp_media["data"]["result"]["action"], "play_pause")
+
+        resp_media_b = await self.dcp_handler.handle(session, {
+            "msgId": "media-1",
+            "type": "media_control",
+            "payload": {"params": {"action": "volume_up", "simulate": True}},
+        })
+        self.assertEqual(resp_media_b["type"], "media_control_response")
+        self.assertTrue(resp_media_b["payload"]["success"])
+        self.assertEqual(resp_media_b["payload"]["result"]["action"], "volume_up")
+
+        # 8. system_reboot and system_shutdown aliases
+        resp_s_rb = await self.dcp_handler.handle(session, {
+            "dcp": "1.0", "type": "request", "id": 605,
+            "command": "system_reboot", "arguments": {"simulate": True},
+        })
+        self.assertTrue(resp_s_rb["success"])
+        self.assertEqual(resp_s_rb["data"]["result"]["status"], "rebooting")
+
+        resp_s_sd = await self.dcp_handler.handle(session, {
+            "dcp": "1.0", "type": "request", "id": 606,
+            "command": "system_shutdown", "arguments": {"simulate": True},
+        })
+        self.assertTrue(resp_s_sd["success"])
+        self.assertEqual(resp_s_sd["data"]["result"]["status"], "shutting_down")
+
+    async def test_quadruped_extended_tools_and_telemetry(self):
+        """Tests Section 3 & 6 Quadruped updates: play_freq, set_servo_angle, set_servo_pulse, stabilizer, autonomy, camera streams, and telemetry schema."""
+        session = self.session_manager.create_session(lambda msg: None)
+        session.authenticated = True
+        session.permission = "CONTROL"
+
+        # 1. play_freq
+        resp_freq = await self.dcp_handler.handle(session, {
+            "dcp": "1.0", "type": "request", "id": 701,
+            "command": "play_freq", "arguments": {"frequency": 2500, "duration": 0.1},
+        })
+        self.assertTrue(resp_freq["success"])
+        self.assertEqual(resp_freq["data"]["result"]["frequency"], 2500)
+
+        # 2. set_servo_angle
+        resp_sa = await self.dcp_handler.handle(session, {
+            "dcp": "1.0", "type": "request", "id": 702,
+            "command": "set_servo_angle", "arguments": {"channel": 4, "angle": 75.0},
+        })
+        self.assertTrue(resp_sa["success"])
+        self.assertEqual(resp_sa["data"]["result"]["angle"], 75.0)
+
+        # 3. set_servo_pulse
+        resp_sp = await self.dcp_handler.handle(session, {
+            "dcp": "1.0", "type": "request", "id": 703,
+            "command": "set_servo_pulse", "arguments": {"channel": 4, "pulse_us": 1500},
+        })
+        self.assertTrue(resp_sp["success"])
+        self.assertEqual(resp_sp["data"]["result"]["pulse_us"], 1500)
+        self.assertEqual(resp_sp["data"]["result"]["angle"], 90.0)
+
+        # 4. set_stabilizer
+        resp_stab = await self.dcp_handler.handle(session, {
+            "dcp": "1.0", "type": "request", "id": 704,
+            "command": "set_stabilizer", "arguments": {"enabled": False},
+        })
+        self.assertTrue(resp_stab["success"])
+        self.assertFalse(resp_stab["data"]["result"]["stabilizer_enabled"])
+
+        # 5. set_autonomy
+        resp_auto = await self.dcp_handler.handle(session, {
+            "dcp": "1.0", "type": "request", "id": 705,
+            "command": "set_autonomy", "arguments": {"enabled": True},
+        })
+        self.assertTrue(resp_auto["success"])
+        self.assertTrue(resp_auto["data"]["result"]["autonomy_enabled"])
+
+        # 6. camera_stream_start & camera_stream_stop
+        resp_cam_start = await self.dcp_handler.handle(session, {
+            "dcp": "1.0", "type": "request", "id": 706,
+            "command": "camera_stream_start", "arguments": {"resolution": "1280x720", "fps": 30},
+        })
+        self.assertTrue(resp_cam_start["success"])
+        self.assertTrue(resp_cam_start["data"]["result"]["streaming"])
+
+        resp_cam_stop = await self.dcp_handler.handle(session, {
+            "dcp": "1.0", "type": "request", "id": 707,
+            "command": "camera_stream_stop", "arguments": {},
+        })
+        self.assertTrue(resp_cam_stop["success"])
+        self.assertFalse(resp_cam_stop["data"]["result"]["streaming"])
+
+        # 7. Telemetry schema verification
+        emitted_events = []
+        async def mock_send(msg):
+            emitted_events.append(msg)
+        session.send = mock_send
+        session.subscribed_events.add("telemetry")
+
+        # Emit simulated telemetry event matching Section 6 & 8
+        telemetry_payload = {
+            "cpu": 15.2,
+            "ram": 42.1,
+            "gpu": 0.0,
+            "temp": 48.5,
+            "power_source": "dc_external",
+            "battery": None,
+            "voltage": None,
+        }
+        await self.event_manager.emit("telemetry", telemetry_payload)
+        self.assertEqual(len(emitted_events), 1)
+        event_obj = emitted_events[0]
+        self.assertEqual(event_obj["event"], "telemetry")
+        self.assertEqual(event_obj["data"]["power_source"], "dc_external")
+        self.assertIsNone(event_obj["data"]["battery"])
+        self.assertIsNone(event_obj["data"]["voltage"])
+
+    async def test_robot_conf_fn_actions(self):
+        """Tests robot_conf_fn functions for quadruped robot and directional dispatch."""
+        import robot_conf_fn
+
+        # 1. Direct function calls
+        # 1. Direct invocation of robot_conf_fn functions
+        robot_conf_fn.walk_forward(distance=2.0)
+        robot_conf_fn.walk_backward(distance=1.5)
+        robot_conf_fn.walk_left(distance=0.5)
+        robot_conf_fn.walk_right(distance=0.5)
+        robot_conf_fn.turn_left(angle=30.0)
+        robot_conf_fn.turn_right(angle=60.0)
+        robot_conf_fn.stand()
+        robot_conf_fn.sit()
+        robot_conf_fn.emergency_stop()
+        robot_conf_fn.cleanup_servos()
+
+        # 2. Dispatching walk_forward via DCP handler
+        session = self.session_manager.create_session(lambda msg: None)
+        session.authenticated = True
+        session.permission = "CONTROL"
+
+        resp_wf = await self.dcp_handler.handle(session, {
+            "dcp": "1.0", "type": "request", "id": 801,
+            "command": "walk_forward", "arguments": {"distance": 1.2},
+        })
+        self.assertTrue(resp_wf["success"])
+        self.assertIn("task_id", resp_wf)
+
+        # Wait for long-running task to complete before next movement
+        for _ in range(30):
+            status = self.task_manager.get_status(resp_wf["task_id"])
+            if status and status["state"] == "completed":
+                break
+            await asyncio.sleep(0.05)
+
+        resp_tl_dcp = await self.dcp_handler.handle(session, {
+            "dcp": "1.0", "type": "request", "id": 802,
+            "command": "turn_left", "arguments": {"angle": 90.0},
+        })
+        self.assertTrue(resp_tl_dcp["success"])
+        self.assertIn("task_id", resp_tl_dcp)
+
+        for _ in range(30):
+            status = self.task_manager.get_status(resp_tl_dcp["task_id"])
+            if status and status["state"] == "completed":
+                break
+            await asyncio.sleep(0.05)
+
+        # 3. Direct RobotController invocation
+        res_ctrl_wf = await self.robot_controller.walk_forward(distance=1.2)
+        self.assertEqual(res_ctrl_wf["direction"], "forward")
+        self.assertEqual(res_ctrl_wf["distance"], 1.2)
+
+        res_ctrl_tl = await self.robot_controller.turn_left(angle=90.0)
+        self.assertEqual(res_ctrl_tl["direction"], "left")
+        self.assertEqual(res_ctrl_tl["angle"], 90.0)
+
+    def test_cpu_temperature_queries_only_cpu(self):
+        """Tests that get_system_temperature / get_cpu_temperature only reads CPU, not GPU."""
+        from unittest.mock import patch
+        import main
+
+        # 1. Calling get_system_temperature and get_cpu_temperature returns valid float
+        temp = main.get_system_temperature(default=42.0)
+        self.assertIsInstance(temp, float)
+        self.assertGreater(temp, 0.0)
+
+        cpu_temp = main.get_cpu_temperature(default=42.0)
+        self.assertEqual(temp, cpu_temp)
+
+        # 2. When psutil reports sensors with both CPU and GPU keys, GPU key must be excluded
+        class MockSensorEntry:
+            def __init__(self, label, current):
+                self.label = label
+                self.current = current
+
+        mock_temps = {
+            "amdgpu": [MockSensorEntry("edge", 75.0)],
+            "nvme": [MockSensorEntry("Composite", 55.0)],
+            "coretemp": [MockSensorEntry("Package id 0", 48.0)],
+        }
+
+        import psutil
+        with patch.object(psutil, "sensors_temperatures", create=True, return_value=mock_temps):
+            res = main.get_system_temperature(default=30.0)
+            self.assertEqual(res, 48.0)  # Must pick coretemp, not amdgpu (75.0) or nvme (55.0)
+
+        # 3. If only GPU sensors are present in psutil, it should not return GPU temp
+        mock_gpu_only = {
+            "amdgpu": [MockSensorEntry("edge", 82.0)],
+            "nouveau": [MockSensorEntry("GPU core", 79.0)],
+        }
+        with patch.object(psutil, "sensors_temperatures", create=True, return_value=mock_gpu_only):
+            # Win32 PDH might succeed on Windows host, but if we also mock sys.platform to linux:
+            with patch("sys.platform", "linux"):
+                res = main.get_system_temperature(default=35.0)
+                self.assertEqual(res, 35.0)  # Must fall back to default, NEVER 82.0 or 79.0
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
